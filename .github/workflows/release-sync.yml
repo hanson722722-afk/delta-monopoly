@@ -1,0 +1,97 @@
+name: Auto Publish to WinGet, Scoop & Chocolatey
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  publish-all:
+    runs-on: windows-latest
+    steps:
+      - name: Extract Version & Asset Info
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.release.tag_name }}"
+          $ver = $tag -replace '^v', ''
+          $exeName = "Delta-Monopoly-Portable-$ver.exe"
+          $url = "https://github.com"
+          $tmp = "$env:TEMP\$exeName"
+          Invoke-WebRequest -Uri $url -OutFile $tmp
+          $sha = (Get-FileHash $tmp -Algorithm SHA256).Hash
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+          echo "exe=$exeName" >> $env:GITHUB_OUTPUT
+          echo "url=$url" >> $env:GITHUB_OUTPUT
+          echo "sha256=$sha" >> $env:GITHUB_OUTPUT
+          echo "sha256_lower=$($sha.ToLower())" >> $env:GITHUB_OUTPUT
+
+      - name: 1. Submit Update to Microsoft WinGet
+        uses: vedantmgoyal9/winget-releaser@main
+        with:
+          identifier: DeltaMonopolyTeam.DeltaMonopoly
+          version: ${{ steps.meta.outputs.version }}
+          installers-regex: '\.exe$'
+          token: ${{ secrets.GH_PAT }}
+
+      - name: 2. Update Personal Scoop Bucket (scoop-tool-library)
+        shell: pwsh
+        run: |
+          git clone https://${{ secrets.GH_PAT }}@https://github.com bucket-repo
+          cd bucket-repo
+          $json = Get-Content "delta-monopoly.json" -Raw | ConvertFrom-Json
+          $json.version = "${{ steps.meta.outputs.version }}"
+          $json.url = "${{ steps.meta.outputs.url }}"
+          $json.hash = "${{ steps.meta.outputs.sha256_lower }}"
+          $json.bin = @(@("${{ steps.meta.outputs.exe }}", "delta-monopoly"))
+          $json.shortcuts = @(@("${{ steps.meta.outputs.exe }}", "Delta Monopoly"))
+          $json | ConvertTo-Json -Depth 4 | Set-Content "delta-monopoly.json" -Encoding UTF8
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@https://github.com"
+          git add delta-monopoly.json
+          git commit -m "delta-monopoly: Update to ${{ steps.meta.outputs.version }}"
+          git push
+
+      - name: 3. Pack & Push to Chocolatey
+        shell: pwsh
+        run: |
+          mkdir choco-pkg\tools -Force
+          $ver = "${{ steps.meta.outputs.version }}"
+          $exe = "${{ steps.meta.outputs.exe }}"
+          $url = "${{ steps.meta.outputs.url }}"
+          $sha = "${{ steps.meta.outputs.sha256 }}"
+          $repoUrl = "https://github.com"
+
+          @"
+          <?xml version="1.0" encoding="utf-8"?>
+          <package xmlns="http://microsoft.com">
+            <metadata>
+              <id>delta-monopoly</id>
+              <version>$ver</version>
+              <packageSourceUrl>$repoUrl</packageSourceUrl>
+              <owners>Chiikawa</owners>
+              <title>Delta Monopoly</title>
+              <authors>DeltaMonopolyTeam</authors>
+              <projectUrl>$repoUrl</projectUrl>
+              <requireLicenseAcceptance>false</requireLicenseAcceptance>
+              <summary>A lightweight, portable Monopoly board game for Windows.</summary>
+              <description>Delta Monopoly is a lightweight, fast-paced Monopoly board game built for Windows.</description>
+            </metadata>
+            <files><file src="tools\**" target="tools" /></files>
+          </package>
+          "@ | Set-Content "choco-pkg\delta-monopoly.nuspec" -Encoding UTF8
+
+          @"
+          `$ErrorActionPreference = 'Stop'
+          `$toolsDir = "`$(Split-Path -parent `$MyInvocation.MyCommand.Definition)"
+          `$exePath  = Join-Path `$toolsDir '$exe'
+          Get-ChocolateyWebFile -PackageName 'delta-monopoly' -FileFullPath `$exePath -Url '$url' -Checksum '$sha' -ChecksumType 'sha256'
+          Install-ChocolateyShortcut -ShortcutFilePath (Join-Path ([Environment]::GetFolderPath('Programs')) 'Delta Monopoly.lnk') -TargetPath `$exePath
+          "@ | Set-Content "choco-pkg\tools\chocolateyinstall.ps1" -Encoding UTF8
+
+          @"
+          `$ErrorActionPreference = 'Stop'
+          Remove-Item (Join-Path ([Environment]::GetFolderPath('Programs')) 'Delta Monopoly.lnk') -Force -ErrorAction SilentlyContinue
+          "@ | Set-Content "choco-pkg\tools\chocolateyuninstall.ps1" -Encoding UTF8
+
+          choco pack choco-pkg\delta-monopoly.nuspec --outputdirectory choco-pkg
+          choco push "choco-pkg\delta-monopoly.$ver.nupkg" --source="https://chocolatey.org" --api-key="${{ secrets.CHOCO_API_KEY }}"
