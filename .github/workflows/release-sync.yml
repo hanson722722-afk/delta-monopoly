@@ -3,6 +3,16 @@ name: Auto Publish to WinGet, Scoop & Chocolatey
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      test_tag:
+        description: '模擬測試用的現有版本標籤 (例如 1.0.7)'
+        required: true
+        default: '1.0.7'
+      dry_run:
+        description: '模擬試跑 (勾選 true 只驗證打包與連線，不實際送出更新)'
+        type: boolean
+        default: true
 
 jobs:
   publish-all:
@@ -12,13 +22,15 @@ jobs:
         id: meta
         shell: pwsh
         run: |
-          $tag = "${{ github.event.release.tag_name }}"
+          $isDryRun = "${{ github.event.inputs.dry_run }}" -eq "true"
+          $tag = if ($isDryRun) { "${{ github.event.inputs.test_tag }}" } else { "${{ github.event.release.tag_name }}" }
           $ver = $tag -replace '^v', ''
           $exeName = "Delta-Monopoly-Portable-$ver.exe"
-          $url = "https://github.com"
+          $url = "https://github.com/hanson722722-afk/delta-monopoly/releases/download/$tag/$exeName"
           $tmp = "$env:TEMP\$exeName"
           Invoke-WebRequest -Uri $url -OutFile $tmp
           $sha = (Get-FileHash $tmp -Algorithm SHA256).Hash
+          echo "dry_run=$isDryRun" >> $env:GITHUB_OUTPUT
           echo "version=$ver" >> $env:GITHUB_OUTPUT
           echo "exe=$exeName" >> $env:GITHUB_OUTPUT
           echo "url=$url" >> $env:GITHUB_OUTPUT
@@ -26,6 +38,7 @@ jobs:
           echo "sha256_lower=$($sha.ToLower())" >> $env:GITHUB_OUTPUT
 
       - name: 1. Submit Update to Microsoft WinGet
+        if: steps.meta.outputs.dry_run != 'true'
         uses: vedantmgoyal9/winget-releaser@main
         with:
           identifier: DeltaMonopolyTeam.DeltaMonopoly
@@ -33,10 +46,10 @@ jobs:
           installers-regex: '\.exe$'
           token: ${{ secrets.GH_PAT }}
 
-      - name: 2. Update Personal Scoop Bucket (scoop-tool-library)
+      - name: 2. Verify & Update Personal Scoop Bucket
         shell: pwsh
         run: |
-          git clone https://${{ secrets.GH_PAT }}@https://github.com bucket-repo
+          git clone https://${{ secrets.GH_PAT }}@github.com/hanson722722-afk/scoop-tool-library.git bucket-repo
           cd bucket-repo
           $json = Get-Content "delta-monopoly.json" -Raw | ConvertFrom-Json
           $json.version = "${{ steps.meta.outputs.version }}"
@@ -45,11 +58,15 @@ jobs:
           $json.bin = @(@("${{ steps.meta.outputs.exe }}", "delta-monopoly"))
           $json.shortcuts = @(@("${{ steps.meta.outputs.exe }}", "Delta Monopoly"))
           $json | ConvertTo-Json -Depth 4 | Set-Content "delta-monopoly.json" -Encoding UTF8
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@https://github.com"
-          git add delta-monopoly.json
-          git commit -m "delta-monopoly: Update to ${{ steps.meta.outputs.version }}"
-          git push
+          if ("${{ steps.meta.outputs.dry_run }}" -eq "true") {
+            Write-Host "【模擬試跑成功】已成功驗證 GH_PAT 權限並完成 Scoop JSON 轉換！" -ForegroundColor Green
+          } else {
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add delta-monopoly.json
+            git commit -m "delta-monopoly: Update to ${{ steps.meta.outputs.version }}"
+            git push
+          }
 
       - name: 3. Pack & Push to Chocolatey
         shell: pwsh
@@ -59,11 +76,11 @@ jobs:
           $exe = "${{ steps.meta.outputs.exe }}"
           $url = "${{ steps.meta.outputs.url }}"
           $sha = "${{ steps.meta.outputs.sha256 }}"
-          $repoUrl = "https://github.com"
+          $repoUrl = "https://github.com/hanson722722-afk/delta-monopoly"
 
           @"
           <?xml version="1.0" encoding="utf-8"?>
-          <package xmlns="http://microsoft.com">
+          <package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
             <metadata>
               <id>delta-monopoly</id>
               <version>$ver</version>
@@ -81,17 +98,22 @@ jobs:
           "@ | Set-Content "choco-pkg\delta-monopoly.nuspec" -Encoding UTF8
 
           @"
-          `$ErrorActionPreference = 'Stop'
-          `$toolsDir = "`$(Split-Path -parent `$MyInvocation.MyCommand.Definition)"
-          `$exePath  = Join-Path `$toolsDir '$exe'
-          Get-ChocolateyWebFile -PackageName 'delta-monopoly' -FileFullPath `$exePath -Url '$url' -Checksum '$sha' -ChecksumType 'sha256'
-          Install-ChocolateyShortcut -ShortcutFilePath (Join-Path ([Environment]::GetFolderPath('Programs')) 'Delta Monopoly.lnk') -TargetPath `$exePath
+          $ErrorActionPreference = 'Stop'
+          $toolsDir = "$(Split-Path -parent $MyInvocation.MyCommand.Definition)"
+          $exePath  = Join-Path $toolsDir '$exe'
+          Get-ChocolateyWebFile -PackageName 'delta-monopoly' -FileFullPath $exePath -Url '$url' -Checksum '$sha' -ChecksumType 'sha256'
+          Install-ChocolateyShortcut -ShortcutFilePath (Join-Path ([Environment]::GetFolderPath('Programs')) 'Delta Monopoly.lnk') -TargetPath $exePath
           "@ | Set-Content "choco-pkg\tools\chocolateyinstall.ps1" -Encoding UTF8
 
           @"
-          `$ErrorActionPreference = 'Stop'
+          $ErrorActionPreference = 'Stop'
           Remove-Item (Join-Path ([Environment]::GetFolderPath('Programs')) 'Delta Monopoly.lnk') -Force -ErrorAction SilentlyContinue
           "@ | Set-Content "choco-pkg\tools\chocolateyuninstall.ps1" -Encoding UTF8
 
           choco pack choco-pkg\delta-monopoly.nuspec --outputdirectory choco-pkg
-          choco push "choco-pkg\delta-monopoly.$ver.nupkg" --source="https://chocolatey.org" --api-key="${{ secrets.CHOCO_API_KEY }}"
+          if ("${{ steps.meta.outputs.dry_run }}" -eq "true") {
+            if (-not "${{ secrets.CHOCO_API_KEY }}") { throw "CHOCO_API_KEY 未設定！" }
+            Write-Host "【模擬試跑成功】Chocolatey 套件打包零錯誤，且 CHOCO_API_KEY 已讀取成功！" -ForegroundColor Green
+          } else {
+            choco push "choco-pkg\delta-monopoly.$ver.nupkg" --source="https://push.chocolatey.org/" --api-key="${{ secrets.CHOCO_API_KEY }}"
+          }
